@@ -75,6 +75,11 @@ h1{font-size:22px;margin:0 0 4px;letter-spacing:-.02em}
 body.offline .offline-banner{display:flex}
 body.offline .view .card:not(.always){opacity:.5;pointer-events:none;filter:saturate(.6)}
 
+.lock-banner{display:none;align-items:center;gap:12px;background:var(--accent-weak);color:var(--accent);border:1px solid color-mix(in srgb,var(--accent) 30%,transparent);padding:12px 16px;border-radius:var(--r);margin:0 auto 18px;max-width:1240px;font-weight:500}
+body.locked:not(.offline) .lock-banner{display:flex}
+.jog:disabled,.preset:disabled,.bedmap .pt:disabled{opacity:.4;pointer-events:none}
+body.locked .drop{opacity:.45;pointer-events:none}
+
 /* ---------- controles ---------- */
 .btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:9px 14px;border-radius:var(--r-sm);border:1px solid var(--border);background:var(--surface);cursor:pointer;font-weight:600;white-space:nowrap;transition:background .12s,border-color .12s,transform .05s}
 .btn:hover{background:var(--surface2);border-color:color-mix(in srgb,var(--text) 18%,var(--border))}
@@ -244,6 +249,8 @@ canvas{width:100%;display:block}
 
   <div class="content">
     <div class="offline-banner"><svg class="i" viewBox="0 0 24 24"><path d="M12 9v4M12 17h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg><span>Impressora desconectada. Ligue o cabo USB e clique em <b>Conectar</b> na barra lateral.</span></div>
+
+    <div class="lock-banner"><svg class="i" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg><span>Impressão em andamento: os controles que podem estragar a peça estão bloqueados.</span></div>
 
     <!-- ================= PAINEL ================= -->
     <section class="view on" data-view="painel">
@@ -553,6 +560,7 @@ $('#refreshPorts').onclick = loadPorts;
 $('#connBtn').onclick = async () => {
   if (S && (S.connected || S.connecting)) {
     if (S.job.active && !await ask('Desconectar?', 'Há uma impressão pelo USB em andamento. Desconectar vai interrompê-la.', 'Desconectar', true)) return;
+    if (S.sd.active && !await ask('Desconectar?', 'A impressão pelo cartão continua, mas reconectar pode reiniciar a placa em algumas impressoras e interromper a peça.', 'Desconectar', true)) return;
     api('disconnect');
   } else {
     const port = $('#ports').value;
@@ -561,12 +569,25 @@ $('#connBtn').onclick = async () => {
   }
 };
 
+// ---------------- bloqueio durante a impressão ----------------
+const LOCK_SEL = ['home', 'present', 'motors_off', 'cooldown', 'zoff_test', 'sd_list'].map(a => `[data-act=${a}]`).join(',') +
+  ',[data-jog],[data-home],[data-preheat],[data-off],[data-extrude],[data-fil],.pt,#autoLevel,#levToggle,#zoffApply,#powerResume,[data-gcode]';
+const SAFE_GCODE = ['M503', 'M420 V', 'M119', 'M114'];
+const isLocked = () => !!S && (S.locked ?? (S.job.active || S.sd.active));
+function applyLock() {
+  const l = isLocked();
+  document.body.classList.toggle('locked', l);
+  $$(LOCK_SEL).forEach(b => { if (!SAFE_GCODE.includes(b.dataset.gcode)) b.disabled = l; });
+  $('#gfile').disabled = l;
+  $('#sdPrint').disabled = l || !selFile;
+}
+
 // ---------------- ações simples ----------------
 $$('[data-act]').forEach(b => b.onclick = () => api(b.dataset.act));
 $$('[data-gcode]').forEach(b => b.onclick = () => gcode(...b.dataset.gcode.split('|')));
 $$('[data-home]').forEach(b => b.onclick = () => api('home', {axes: b.dataset.home}));
 $$('[data-jog]').forEach(b => b.onclick = () => { const [a, s] = b.dataset.jog.split(':'); jog(a, +s); });
-function jog(axis, sign) { api('jog', {axis, dist: step * sign}); }
+function jog(axis, sign) { if (isLocked()) return toast('Bloqueado durante a impressão', 'err'); api('jog', {axis, dist: step * sign}); }
 $$('[data-step]').forEach(b => b.onclick = () => { const [id, d] = b.dataset.step.split(':'); const i = $('#' + id); i.value = Math.max(0, (+i.value || 0) + +d); });
 $$('[data-temp]').forEach(b => b.onclick = () => {
   const k = b.dataset.temp, v = +$('#' + {hot: 'hotIn', bed: 'bedIn', hot2: 'hotIn2', bed2: 'bedIn2'}[k]).value;
@@ -636,6 +657,7 @@ flow.onchange = () => api('flow', {pct: +flow.value});
 $$('[data-bs]').forEach(b => b.onclick = () => api('babystep', {z: +b.dataset.bs}));
 $('#sdPrint').onclick = () => selFile && startSd(selFile);
 async function startSd(name) {
+  if (isLocked()) return toast('Já há uma impressão em andamento', 'err');
   if (await ask('Imprimir do cartão', `Começar a imprimir ${name}?\n\nConfira se a mesa está livre.`, 'Imprimir')) {
     api('sd_print', {file: name}).then(r => r.ok && toast('Impressão iniciada', 'ok'));
   }
@@ -648,7 +670,7 @@ drop.addEventListener('drop', ev => ev.dataTransfer.files[0] && uploadPrint(ev.d
 $('#gfile').onchange = e => { e.target.files[0] && uploadPrint(e.target.files[0]); e.target.value = ''; };
 async function uploadPrint(f) {
   if (!S?.connected) return toast('Conecte a impressora primeiro', 'err');
-  if (S.job.active || S.sd.active) return toast('Já há uma impressão em andamento', 'err');
+  if (isLocked()) return toast('Já há uma impressão em andamento', 'err');
   if (!await ask('Imprimir pelo USB', `Imprimir ${f.name} (${(f.size / 1048576).toFixed(1)} MB)?\n\nNão desligue, suspenda nem desconecte o computador até o fim.`, 'Imprimir')) return;
   const r = await (await fetch('/api/upload?name=' + encodeURIComponent(f.name), {method: 'POST', body: f})).json();
   r.ok ? toast('Impressão pelo USB iniciada', 'ok') : toast(r.msg, 'err');
@@ -701,7 +723,7 @@ document.addEventListener('keydown', e => {
   if (localStorage.view !== 'movimento' || /INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName) || $('#modal').classList.contains('on')) return;
   const map = {ArrowLeft: ['X', -1], ArrowRight: ['X', 1], ArrowUp: ['Y', 1], ArrowDown: ['Y', -1], PageUp: ['Z', 1], PageDown: ['Z', -1]};
   if (map[e.key]) { e.preventDefault(); jog(...map[e.key]); }
-  else if (e.key === 'h' || e.key === 'H') api('home');
+  else if ((e.key === 'h' || e.key === 'H') && !e.repeat) isLocked() ? toast('Bloqueado durante a impressão', 'err') : api('home');
 });
 
 // ---------------- renderização ----------------
@@ -721,6 +743,7 @@ function fmtDur(s) {
 function render() {
   const on = S.connected;
   document.body.classList.toggle('offline', !on);
+  applyLock();
   // conexão
   const cd = $('#cdot'), sd = $('#sdot');
   let ct = 'Desconectado', cls = '';
@@ -811,7 +834,7 @@ function renderFiles() {
     <div class="fi"><svg class="i" viewBox="0 0 24 24" style="width:18px;height:18px"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/></svg></div>
     <span class="nm">${f.name}</span><span class="sz">${f.size > 1048576 ? (f.size / 1048576).toFixed(1) + ' MB' : Math.round(f.size / 1024) + ' KB'}</span></div>`).join('');
   $$('.file-item').forEach(d => {
-    d.onclick = () => { selFile = d.dataset.f; $('#sdPrint').disabled = false; filesKey = ''; renderFiles(); };
+    d.onclick = () => { selFile = d.dataset.f; applyLock(); filesKey = ''; renderFiles(); };
     d.ondblclick = () => startSd(d.dataset.f);
   });
 }

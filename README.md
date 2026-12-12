@@ -27,6 +27,8 @@ Tema escuro:
 - **Nivelamento:** teste do papel, malha medida pelo sensor e Z-offset
 - **Imprimir:** pelo cartão de memória ou pelo USB
 - **Console:** mensagens da impressora e envio de G-code
+- **Proteção:** durante a impressão, movimento, Home, filamento, nivelamento e
+  desligar aquecedores ficam bloqueados
 
 ## Configuração usada no desenvolvimento
 
@@ -81,8 +83,6 @@ computador.
 - A porcentagem da ventoinha mostra o último valor definido no programa, não o
   que o G-code da peça definiu.
 - Durante a impressão pelo cartão, a posição X/Y/Z mostrada não é atualizada.
-- Os controles de movimento e temperatura não são bloqueados durante a
-  impressão. Usá-los nessa hora pode estragar a peça.
 - Na impressão pelo USB, o computador precisa ficar ligado até o fim.
 - O Home (`G28`) pode desativar a malha. Para usá-la ao imprimir, coloque
   `M420 S1` depois do `G28` no G-code inicial do fatiador.

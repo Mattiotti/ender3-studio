@@ -70,6 +70,8 @@ class Printer:
         self._files = None
         self._mesh = None
         self._asked_file = False
+        self._idle_reports = 0
+        self.last_cmd = ""
         self.job_lines = None
         self.job_idx = 0
         self.reset_state()
@@ -81,7 +83,7 @@ class Printer:
             "hot": None, "hotT": 0.0, "bed": None, "bedT": 0.0,
             "x": None, "y": None, "z": None, "homed": False,
             "zoff": None, "leveling": None, "mesh": None,
-            "sd_ok": None, "files": None,
+            "sd_ok": None, "files": None, "sd_checked": False,
             "sd": {"active": False, "paused": False, "done": False, "file": None,
                    "progress": 0.0, "elapsed": None},
             "job": {"active": False, "paused": False, "name": None, "done": 0, "total": 0,
@@ -100,6 +102,7 @@ class Printer:
             st = json.loads(json.dumps(self.st))
             st["busy"] = self.waiting
             st["queue"] = len(self.cmds)
+            st["locked"] = self.locked
             return {
                 "state": st,
                 "history": list(self.history),
@@ -111,6 +114,13 @@ class Printer:
     @property
     def connected(self):
         return self.running and self.ser is not None
+
+    @property
+    def locked(self):
+        """Imprimindo (ou pausada), ou ainda sem saber se há impressão do cartão."""
+        st = self.st
+        return bool(st["job"]["active"] or st["sd"]["active"]
+                    or (st["connected"] and not st["sd_checked"]))
 
     def connect(self, port):
         if self.running:
@@ -124,6 +134,10 @@ class Printer:
             self.history.clear()
         self.waiting = False
         self.resend = False
+        self._files = None
+        self._mesh = None
+        self._asked_file = False
+        self._idle_reports = 0
         self.job_lines = None
         self.running = True
         self.thread = threading.Thread(target=self._loop, daemon=True)
@@ -189,6 +203,7 @@ class Printer:
         body = f"N{self.line_no} {line}"
         raw = f"{body}*{checksum(body)}\n"
         self.last_sent = raw
+        self.last_cmd = line.upper()
         self.line_no += 1
         self.ser.write(raw.encode())
         self.waiting = True
@@ -233,7 +248,8 @@ class Printer:
             with self.lock:
                 self.st["connected"] = True
                 self.st["connecting"] = False
-            self.send("M155 S0", "M115", "M114", "M851", "M21", "M20", "M420 V", "M27")
+            # M27 primeiro: se já houver impressão do cartão, não mexe no cartão.
+            self.send("M27", "M155 S0", "M115", "M114", "M851")
             while self.running:
                 self._read()
                 if not self.waiting:
@@ -297,6 +313,10 @@ class Printer:
                 self.resend = False
             else:
                 self.waiting = False
+                if self.last_cmd == "M27" and not st["sd_checked"]:
+                    st["sd_checked"] = True
+                    if not st["sd"]["active"]:
+                        self.cmds.extend(["M20", "M420 V"])
             quiet = True
         elif l.lower().startswith(("resend:", "rs:")):
             self.resend = True
@@ -343,6 +363,7 @@ class Printer:
             quiet = True
         elif "End file list" in l:
             st["files"] = self._files or []
+            st["sd_ok"] = True
             self._files = None
             quiet = True
         elif self._files is not None:
@@ -355,6 +376,8 @@ class Printer:
         m = RE_SDPROG.search(l)
         if m:
             a, b = int(m.group(1)), int(m.group(2))
+            st["sd_ok"] = True
+            self._idle_reports = 0
             sd.update(active=True, paused=False, done=False, progress=100.0 * a / max(b, 1))
             if not sd["file"] and not self._asked_file:
                 self._asked_file = True
@@ -366,8 +389,11 @@ class Printer:
                 sd["file"] = name
             quiet = True
         if "Not SD printing" in l:
+            # duas respostas seguidas: a primeira pode ter saído antes do M24
             if sd["active"] and not sd["paused"]:
-                sd["active"] = False
+                self._idle_reports += 1
+                if self._idle_reports >= 2:
+                    sd["active"] = False
             quiet = True
         if "Done printing file" in l:
             sd.update(active=False, paused=False, done=True, progress=100.0)
@@ -405,6 +431,38 @@ def heat_cmds(req):
     return []
 
 
+# Durante a impressão só passam leitura, ajustes finos e pausar/cancelar.
+PRINT_OK_ACTIONS = {"temp", "fan", "speed", "flow", "babystep", "mesh_refresh", "gcode",
+                    "sd_pause", "sd_resume", "sd_stop", "usb_pause", "usb_resume", "usb_stop",
+                    "emergency", "unlock"}
+PRINT_OK_GCODE = {"M27", "M31", "M105", "M106", "M107", "M114", "M115", "M117", "M119",
+                  "M220", "M221", "M290", "M503"}
+PRINT_OK_EXACT = {"M851", "M420 V"}
+LOCK_MSG = "Bloqueado durante a impressão. Cancele ou espere terminar para usar."
+MIN_PRINT_HOT = 170
+
+
+def blocked_reason(req):
+    """Motivo para recusar a ação durante a impressão, ou None se for permitida."""
+    if not P.locked:
+        return None
+    a = req.get("action")
+    if a not in PRINT_OK_ACTIONS:
+        return LOCK_MSG
+    if a == "temp":
+        if req.get("hot") is not None and int(req["hot"]) < MIN_PRINT_HOT:
+            return f"Durante a impressão, o bico precisa ficar em {MIN_PRINT_HOT} °C ou mais."
+        if req.get("bed") is not None and int(req["bed"]) <= 0:
+            return "A mesa não pode ser desligada durante a impressão."
+    if a == "gcode":
+        for c in req.get("cmds", []):
+            for line in str(c).splitlines():
+                line = " ".join(line.split(";", 1)[0].upper().split())
+                if line and line.split()[0] not in PRINT_OK_GCODE and line not in PRINT_OK_EXACT:
+                    return f"{line.split()[0]}: {LOCK_MSG}"
+    return None
+
+
 def act(req):
     a = req.get("action")
     st = P.st
@@ -420,6 +478,9 @@ def act(req):
         return {"ok": True}
     if not P.connected:
         return {"ok": False, "msg": "Conecte a impressora primeiro."}
+    reason = blocked_reason(req)
+    if reason:
+        return {"ok": False, "msg": reason}
 
     if a == "gcode":
         P.send(*req.get("cmds", []))
@@ -477,12 +538,14 @@ def act(req):
     elif a == "sd_print":
         name = req["file"]
         with P.lock:
+            P._idle_reports = 0
             st["sd"].update(active=True, paused=False, done=False, file=name, progress=0.0, elapsed=0)
         P.send(f"M23 {name}", "M24", "M27")
     elif a == "sd_pause":
         st["sd"]["paused"] = True
         P.send("M25")
     elif a == "sd_resume":
+        P._idle_reports = 0
         st["sd"]["paused"] = False
         P.send("M24")
     elif a == "sd_stop":
@@ -574,6 +637,8 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/upload":
             if not P.connected:
                 return self._json({"ok": False, "msg": "Conecte a impressora primeiro."})
+            if P.locked:
+                return self._json({"ok": False, "msg": "Já há uma impressão em andamento."})
             name = unquote(parse_qs(u.query).get("name", ["arquivo.gcode"])[0])
             P.start_job(name, body.decode("utf-8", errors="replace"))
             return self._json({"ok": True})
