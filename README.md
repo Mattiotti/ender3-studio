@@ -4,10 +4,25 @@ Programa para controlar a Creality Ender-3 Pro pelo cabo USB, sem usar o menu
 nem o botão seletor da impressora. A interface abre como uma janela de
 aplicativo e funciona sem internet.
 
-> **Estado do projeto:** conexão e leitura (temperaturas, posição, Z-offset,
-> malha e lista de arquivos do cartão) foram testadas na impressora abaixo.
-> Movimento, aquecimento, extrusão, nivelamento e impressão **ainda não foram
-> testados**. Fique perto da impressora ao usar essas funções.
+![Painel durante uma impressão pelo cartão de memória](docs/painel.png)
+
+> **Estado do projeto:** já foram usados na impressora abaixo: conexão, Home
+> X/Y, movimento do eixo Z, aquecimento do bico, extrusão, troca de filamento e
+> início de impressão pelo cartão. **Ainda não foram testados:** impressão pelo
+> USB, pausar e cancelar, medição automática da mesa, ajuste do Z-offset e
+> babystep. Fique perto da impressora ao usar essas funções.
+
+## Telas
+
+Capturas feitas com a impressora conectada e imprimindo.
+
+| Temperatura | Nivelamento |
+|---|---|
+| ![Temperatura e ventoinha](docs/temperatura.png) | ![Malha da mesa e Z-offset](docs/nivelamento.png) |
+
+Tema escuro:
+
+![Painel no tema escuro](docs/painel-escuro.png)
 
 ## Funções
 
@@ -71,6 +86,9 @@ computador.
 - Os arquivos do cartão aparecem apenas com nomes curtos (`PIRAMI~1.GCO`).
 - A porcentagem da ventoinha mostra o último valor definido no programa, não o
   que o G-code da peça definiu.
+- Durante a impressão pelo cartão, a posição X/Y/Z mostrada não é atualizada.
+- Os controles de movimento e temperatura não são bloqueados durante a
+  impressão. Usá-los nessa hora pode estragar a peça.
 - Na impressão pelo USB, o computador precisa ficar ligado até o fim.
 - O Home (`G28`) pode desativar a malha. Para usá-la ao imprimir, coloque
   `M420 S1` depois do `G28` no G-code inicial do fatiador.
@@ -79,4 +97,5 @@ computador.
 
 - `ender3_studio.py`: comunicação serial e servidor local
 - `ui/index.html`: interface
+- `docs/`: imagens do README
 - `Abrir Ender 3 Studio.bat`: atalho para Windows
