@@ -206,6 +206,10 @@ canvas{width:100%;display:block}
 .dialog h2{margin:0 0 8px;font-size:18px}
 .dialog p{margin:0 0 20px;color:var(--muted);line-height:1.55;white-space:pre-line}
 .dialog .btns{justify-content:flex-end}
+.choices{display:flex;flex-direction:column;gap:8px;margin-bottom:14px}
+.choices:empty{display:none}
+.choices .btn{justify-content:flex-start;text-align:left;padding:12px 14px;white-space:normal}
+.choices small{display:block;font-weight:400;opacity:.8;margin-top:2px}
 .toasts{position:fixed;right:22px;bottom:22px;display:flex;flex-direction:column;gap:8px;z-index:60}
 .toast{background:var(--text);color:var(--bg);padding:11px 16px;border-radius:12px;box-shadow:var(--shadow);font-weight:500;max-width:380px;animation:fade .2s}
 .toast.err{background:var(--err);color:#fff}
@@ -250,7 +254,7 @@ canvas{width:100%;display:block}
   <div class="content">
     <div class="offline-banner"><svg class="i" viewBox="0 0 24 24"><path d="M12 9v4M12 17h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg><span>Impressora desconectada. Ligue o cabo USB e clique em <b>Conectar</b> na barra lateral.</span></div>
 
-    <div class="lock-banner"><svg class="i" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg><span>Impressão em andamento: os controles que podem estragar a peça estão bloqueados.</span></div>
+    <div class="lock-banner"><svg class="i" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg><span id="lockText"></span></div>
 
     <!-- ================= PAINEL ================= -->
     <section class="view on" data-view="painel">
@@ -458,11 +462,11 @@ canvas{width:100%;display:block}
           <p class="hint">Imprimir pelo cartão é o mais seguro: continua mesmo se o computador desligar. Clique duas vezes num arquivo para imprimir.</p>
         </div>
         <div class="card">
-          <h3>Pelo computador (USB)</h3>
+          <h3>Do computador</h3>
           <label class="drop" id="drop"><input type="file" id="gfile" accept=".gcode,.gco,.g" hidden>
             <svg class="i" viewBox="0 0 24 24" style="width:30px;height:30px"><path d="M12 16V4M7 9l5-5 5 5M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg>
             <div style="font-weight:600;margin-top:6px">Arraste um .gcode aqui</div><div style="font-size:12px">ou clique para escolher</div></label>
-          <p class="hint">O computador precisa ficar ligado, sem suspender, até o fim da impressão.</p>
+          <p class="hint">Você escolhe: salvar no cartão (depois pode desligar o computador) ou imprimir direto pelo USB.</p>
           <h3 style="margin-top:18px">Queda de energia</h3>
           <button class="btn sm" id="powerResume">Retomar impressão interrompida</button>
         </div>
@@ -490,7 +494,7 @@ canvas{width:100%;display:block}
   </div>
 </main>
 
-<div class="modal" id="modal"><div class="dialog"><h2 id="mTitle"></h2><p id="mText"></p><div class="btns"><button class="btn" id="mNo">Cancelar</button><button class="btn pri" id="mYes">Confirmar</button></div></div></div>
+<div class="modal" id="modal"><div class="dialog"><h2 id="mTitle"></h2><p id="mText"></p><div class="choices" id="mChoices"></div><div class="btns"><button class="btn" id="mNo">Cancelar</button><button class="btn pri" id="mYes">Confirmar</button></div></div></div>
 <div class="toasts" id="toasts"></div>
 
 <script>
@@ -529,6 +533,23 @@ function ask(title, text, yes = 'Confirmar', danger = false) {
     y.onclick = () => done(true); $('#mNo').onclick = () => done(false);
   });
 }
+
+function choose(title, text, options) {
+  return new Promise(res => {
+    $('#mTitle').textContent = title; $('#mText').textContent = text;
+    const box = $('#mChoices'), yes = $('#mYes'); yes.style.display = 'none';
+    const done = v => { $('#modal').classList.remove('on'); box.innerHTML = ''; yes.style.display = ''; $('#mNo').onclick = null; res(v); };
+    options.forEach(([value, label, note], i) => {
+      const b = document.createElement('button'); b.className = 'btn ' + (i ? '' : 'pri');
+      const d = document.createElement('div'), s = document.createElement('small');
+      d.textContent = label; s.textContent = note; d.appendChild(s); b.appendChild(d);
+      b.onclick = () => done(value); box.appendChild(b);
+    });
+    $('#mNo').onclick = () => done(null);
+    $('#modal').classList.add('on');
+  });
+}
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
 
 // ---------------- navegação ----------------
 function go(v) {
@@ -579,6 +600,7 @@ function applyLock() {
   document.body.classList.toggle('locked', l);
   $$(LOCK_SEL).forEach(b => { if (!SAFE_GCODE.includes(b.dataset.gcode)) b.disabled = l; });
   $('#gfile').disabled = l;
+  $('#lockText').textContent = S?.up?.active ? 'Copiando para o cartão: não desligue nem suspenda o computador até terminar.' : 'Impressão em andamento: os controles que podem estragar a peça estão bloqueados.';
   $('#sdPrint').disabled = l || !selFile;
 }
 
@@ -668,14 +690,29 @@ const drop = $('#drop');
 ['dragleave', 'drop'].forEach(e => drop.addEventListener(e, ev => { ev.preventDefault(); drop.classList.remove('over'); }));
 drop.addEventListener('drop', ev => ev.dataTransfer.files[0] && uploadPrint(ev.dataTransfer.files[0]));
 $('#gfile').onchange = e => { e.target.files[0] && uploadPrint(e.target.files[0]); e.target.value = ''; };
+const SD_RATE = 5000; // bytes por segundo (medido na V4.2.7: ~5500)
 async function uploadPrint(f) {
   if (!S?.connected) return toast('Conecte a impressora primeiro', 'err');
   if (isLocked()) return toast('Já há uma impressão em andamento', 'err');
-  if (!await ask('Imprimir pelo USB', `Imprimir ${f.name} (${(f.size / 1048576).toFixed(1)} MB)?\n\nNão desligue, suspenda nem desconecte o computador até o fim.`, 'Imprimir')) return;
-  const r = await (await fetch('/api/upload?name=' + encodeURIComponent(f.name), {method: 'POST', body: f})).json();
-  r.ok ? toast('Impressão pelo USB iniciada', 'ok') : toast(r.msg, 'err');
+  const size = f.size > 1048576 ? (f.size / 1048576).toFixed(1).replace('.', ',') + ' MB' : Math.ceil(f.size / 1024) + ' KB';
+  const how = await choose(f.name, `Tamanho: ${size} · cópia para o cartão: cerca de ${fmtDur(f.size / SD_RATE)}`, [
+    ['print', 'Salvar no cartão e imprimir', 'Quando a cópia terminar, o computador pode ser desligado.'],
+    ['save', 'Só salvar no cartão', 'Para imprimir depois.'],
+    ['usb', 'Imprimir direto pelo USB', 'Começa na hora, mas o computador precisa ficar ligado até o fim.']]);
+  if (!how) return;
+  if (how !== 'save' && !await ask('Mesa livre?', how === 'print' ? 'A impressão começa sozinha assim que a cópia terminar.\n\nConfira se a mesa está livre.' : 'A impressão começa agora.\n\nConfira se a mesa está livre.', 'Sim, continuar')) return;
+  const q = how === 'usb' ? 'to=usb' : 'to=sd&print=' + (how === 'print' ? 1 : 0);
+  try {
+    const r = await (await fetch(`/api/upload?${q}&name=` + encodeURIComponent(f.name), {method: 'POST', body: f})).json();
+    if (!r.ok) return toast(r.msg, 'err');
+    toast(how === 'usb' ? 'Impressão pelo USB iniciada' : 'Copiando para o cartão…', 'ok');
+  } catch (e) { toast('Sem comunicação com o programa', 'err'); }
 }
 async function printCtl(kind) {
+  if (kind === 'upcancel') {
+    if (await ask('Cancelar a cópia?', 'A cópia para e o arquivo incompleto é apagado do cartão.', 'Cancelar cópia', true)) api('up_cancel');
+    return;
+  }
   const usb = S.job.active;
   if (kind === 'stop') {
     if (!await ask('Cancelar impressão?', 'A impressão será interrompida, os aquecedores desligados e o bico levantado.', 'Cancelar impressão', true)) return;
@@ -762,7 +799,8 @@ function render() {
       const p = S.job.active ? 100 * S.job.done / Math.max(S.job.total, 1) : S.sd.progress;
       const paused = S.job.active ? S.job.paused : S.sd.paused;
       st = (paused ? 'Pausado ' : 'Imprimindo ') + p.toFixed(0) + '%'; scls = paused ? 'warn' : 'ok';
-    } else if (S.busy || S.queue) { st = 'Trabalhando…'; scls = 'warn'; }
+    } else if (S.up?.active) { st = 'Copiando ' + Math.floor(100 * S.up.done / Math.max(S.up.total, 1)) + '%'; scls = 'warn'; }
+    else if (S.busy || S.queue) { st = 'Trabalhando…'; scls = 'warn'; }
     else st = 'Pronta';
   }
   sd.className = 'dot ' + scls; $('#stext').textContent = st;
@@ -842,7 +880,22 @@ function renderFiles() {
 function renderPrint() {
   const j = S.job, sd = S.sd;
   let html;
-  if (j.active || sd.active) {
+  const up = S.up || {};
+  if (up.active) {
+    const p = 100 * up.done / Math.max(up.total, 1), el = NOW - up.started, C = 2 * Math.PI * 50;
+    const left = p > 2 ? el * (100 - p) / p : null;
+    html = `<div class="print">
+      <div class="ring"><svg width="118" height="118"><circle cx="59" cy="59" r="50" stroke="var(--surface2)" stroke-width="10" fill="none"/>
+        <circle cx="59" cy="59" r="50" stroke="var(--warn)" stroke-width="10" fill="none" stroke-linecap="round" stroke-dasharray="${C}" stroke-dashoffset="${C * (1 - p / 100)}"/></svg>
+        <div class="pct">${Math.floor(p)}%</div></div>
+      <div class="info">
+        <div class="file">${esc(up.name)}</div>
+        <div><span class="badge warn">${{close: 'Conferindo', verify: 'Conferindo', delete: 'Apagando incompleto'}[up.stage] || 'Copiando para o cartão'}</span></div>
+        <div class="kv"><span>Restante ≈ <b>${fmtDur(left)}</b></span></div>
+        <span class="hint" style="margin:0">${up.print ? 'A impressão começa ao terminar.' : 'Será só salvo, sem imprimir.'} Não desligue o computador ainda.</span>
+        <div class="btns" style="margin-top:6px"><button class="btn danger sm" data-pc="upcancel">■ Cancelar cópia</button></div>
+      </div></div>`;
+  } else if (j.active || sd.active) {
     const usb = j.active;
     const p = usb ? 100 * j.done / Math.max(j.total, 1) : sd.progress;
     const paused = usb ? j.paused : sd.paused;
@@ -862,7 +915,7 @@ function renderPrint() {
           <button class="btn danger sm" data-pc="stop">■ Cancelar</button></div>
       </div></div>`;
   } else {
-    const last = sd.done ? 'Última impressão do cartão concluída ✓' : j.result ? `Última impressão USB ${j.result}` : '';
+    const last = up.result ? (up.ok ? `${esc(up.name)} salvo no cartão como ${esc(up.file)}` : `Cópia para o cartão ${esc(up.result)}`) : sd.done ? 'Última impressão do cartão concluída ✓' : j.result ? `Última impressão USB ${j.result}` : '';
     html = `<div class="idle"><svg class="i" viewBox="0 0 24 24" style="width:34px;height:34px;opacity:.6"><path d="M6 9V3h12v6M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="7" rx="1"/></svg>
       <b style="color:var(--text)">Nenhuma impressão</b><span>${last || 'Escolha um arquivo na aba Imprimir.'}</span>
       <button class="btn sm" data-go2="imprimir" style="margin-top:6px">Ir para Imprimir</button></div>`;
@@ -912,7 +965,7 @@ async function poll() {
   }
   setTimeout(poll, 1000);
 }
-window.addEventListener('beforeunload', e => { if (S?.job?.active) { e.preventDefault(); e.returnValue = ''; } });
+window.addEventListener('beforeunload', e => { if (S?.job?.active || S?.up?.active) { e.preventDefault(); e.returnValue = ''; } });
 
 setTheme(localStorage.theme || 'light');
 go(localStorage.view || 'painel');

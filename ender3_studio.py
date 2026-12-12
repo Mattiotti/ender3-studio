@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
@@ -50,6 +51,45 @@ def parse_duration(s):
     return total
 
 
+MAX_LINE = 95          # limite do Marlin por linha, já com numeração e checksum
+
+
+def prepare_sd_lines(text):
+    """Limpa o G-code para gravar no cartão. Levanta ValueError se não for seguro."""
+    lines = []
+    for raw in text.splitlines():
+        l = raw.split(";", 1)[0].strip()
+        if not l:
+            continue
+        word = l.split()[0].upper()
+        if word in ("M117", "M118", "M108"):      # só mensagens: não fazem falta
+            continue
+        if not l.isascii() or "*" in l:
+            raise ValueError(f"O arquivo tem uma linha que a impressora não aceita: {l[:40]}")
+        # M28/M29/M30/M112/M410 no meio do arquivo encerrariam a gravação ou a impressora
+        if re.search(r"M(?:28|29|30|112|410)(?!\d)", l.upper()):
+            raise ValueError(f"O arquivo tem um comando que impede a gravação: {l[:40]}")
+        if len(l) + 14 > MAX_LINE:
+            raise ValueError(f"O arquivo tem uma linha longa demais para a impressora: {l[:40]}...")
+        lines.append(l)
+    if not lines:
+        raise ValueError("O arquivo não tem nenhum comando.")
+    return lines
+
+
+def short_name(name, taken):
+    """Nome 8.3 que ainda não existe no cartão (o M28 sobrescreveria sem avisar)."""
+    base = unicodedata.normalize("NFKD", os.path.splitext(os.path.basename(name))[0])
+    base = re.sub(r"[^A-Z0-9_]", "", base.encode("ascii", "ignore").decode().upper().replace(" ", "_")) or "PECA"
+    taken = {t.upper() for t in taken}
+    cand, i = base[:8], 1
+    while cand + ".GCO" in taken:
+        suffix = f"_{i}"
+        cand = base[:8 - len(suffix)] + suffix
+        i += 1
+    return cand + ".GCO"
+
+
 class Printer:
     def __init__(self):
         self.lock = threading.RLock()
@@ -59,8 +99,8 @@ class Printer:
         self.running = False
         self.waiting = False
         self.line_no = 0
-        self.last_sent = None
-        self.resend = False
+        self.sent = collections.OrderedDict()
+        self.resend_from = None
         self.last_activity = 0.0
         self.last_poll = 0.0
         self.last_sdpoll = 0.0
@@ -72,6 +112,9 @@ class Printer:
         self._asked_file = False
         self._idle_reports = 0
         self.last_cmd = ""
+        self.up_lines = None
+        self.up_idx = 0
+        self._up_seen = set()
         self.job_lines = None
         self.job_idx = 0
         self.reset_state()
@@ -88,6 +131,8 @@ class Printer:
                    "progress": 0.0, "elapsed": None},
             "job": {"active": False, "paused": False, "name": None, "done": 0, "total": 0,
                     "started": None, "result": None},
+            "up": {"active": False, "stage": None, "name": None, "file": None, "print": False,
+                   "done": 0, "total": 0, "started": None, "result": None, "ok": None},
             "fan": 0, "speed": 100, "flow": 100, "babystep": 0.0,
             "busy": False, "queue": 0,
         }
@@ -119,7 +164,7 @@ class Printer:
     def locked(self):
         """Imprimindo (ou pausada), ou ainda sem saber se há impressão do cartão."""
         st = self.st
-        return bool(st["job"]["active"] or st["sd"]["active"]
+        return bool(st["job"]["active"] or st["sd"]["active"] or st["up"]["active"]
                     or (st["connected"] and not st["sd_checked"]))
 
     def connect(self, port):
@@ -133,7 +178,9 @@ class Printer:
             self.st["port"] = port
             self.history.clear()
         self.waiting = False
-        self.resend = False
+        self.resend_from = None
+        self.sent.clear()
+        self.up_lines = None
         self._files = None
         self._mesh = None
         self._asked_file = False
@@ -167,6 +214,8 @@ class Printer:
             self.cmds.clear()
             self.job_lines = None
             self.st["job"]["active"] = False
+            if self.st["up"]["active"]:
+                self._up_end(False, "interrompida pela emergência")
         if self.ser:
             try:
                 self.ser.write(b"M112\n")
@@ -176,7 +225,7 @@ class Printer:
 
     def unlock(self):
         self.waiting = False
-        self.resend = False
+        self.resend_from = None
         self.log("warn", "Fila destravada manualmente.")
 
     # ------------------------------------------------------------ impressão USB
@@ -198,11 +247,123 @@ class Printer:
             self.st["job"]["paused"] = False
             self.st["job"]["result"] = result
 
+    def start_sd(self, name):
+        """Imprime um arquivo que já está no cartão."""
+        with self.lock:
+            self._idle_reports = 0
+            self.st["sd"].update(active=True, paused=False, done=False, file=name, progress=0.0, elapsed=0)
+            self.cmds.extend([f"M23 {name}", "M24", "M27"])
+
+    # ------------------------------------------------------------ gravar no cartão (M28/M29)
+    def start_upload(self, name, text, then_print):
+        lines = prepare_sd_lines(text)
+        with self.lock:
+            if self.locked:
+                raise ValueError("A impressora está ocupada.")
+            self.up_lines = lines
+            self.up_idx = 0
+            self.st["up"] = {"active": True, "stage": "prepare", "name": name, "file": None,
+                             "print": bool(then_print), "done": 0, "total": len(lines),
+                             "started": time.time(), "result": None, "ok": None}
+
+    def cancel_upload(self):
+        with self.lock:
+            if self.st["up"]["active"]:
+                self._up_error = "cancelada"
+
+    def _up_end(self, ok, result):
+        up = self.st["up"]
+        up.update(active=False, ok=ok, result=result)
+        self.up_lines = None
+        self._up_error = None
+        if ok:
+            self.log("ok", f"{up['name']} salvo no cartão como {up['file']}")
+        else:
+            self.log("info" if result == "cancelada" else "err", f"Cópia para o cartão {result}.")
+
+    _up_error = None
+
+    def _next_upload(self):
+        """Próximo comando da gravação. Só é chamado depois do 'ok' do anterior."""
+        up = self.st["up"]
+        stage = up["stage"]
+        if stage == "prepare":
+            if self.cmds:
+                return self.cmds.popleft()
+            if self._up_error:
+                return self._up_end(False, self._up_error)
+            self._up_seen.clear()
+            up["stage"] = "list"
+            return "M20"
+        if stage == "list":
+            if self._up_error or "listed" not in self._up_seen:
+                return self._up_end(False, self._up_error or "falhou: não consegui ler o cartão")
+            up["file"] = short_name(up["name"], [f["name"] for f in self.st["files"]])
+            up["stage"] = "open"
+            return f"M28 {up['file']}"
+        if stage == "open":
+            # Sem esta confirmação, as linhas seguintes seriam EXECUTADAS pela impressora.
+            if "writing" not in self._up_seen:
+                return self._up_end(False, "falhou: a impressora não abriu o arquivo para gravar")
+            up["stage"] = stage = "send"
+            up["started"] = time.time()
+        if stage == "send":
+            if not self._up_error and self.up_idx < len(self.up_lines):
+                line = self.up_lines[self.up_idx]
+                self.up_idx += 1
+                up["done"] = self.up_idx
+                return line
+            up["stage"] = "close"
+            return "M29"
+        if stage == "close":
+            if self._up_error:
+                up["stage"] = "delete"
+                return f"M30 {up['file']}"       # apaga só o arquivo incompleto que criamos
+            self._up_seen.discard("listed")
+            up["stage"] = "verify"
+            return "M20"
+        if stage == "verify":
+            if self._up_error:
+                up["stage"] = "delete"
+                return f"M30 {up['file']}"
+            size = next((f["size"] for f in self.st["files"] or [] if f["name"].upper() == up["file"]), None)
+            chars = sum(map(len, self.up_lines))
+            n = len(self.up_lines)
+            if "listed" not in self._up_seen or size not in (chars + n, chars + 2 * n):
+                self._up_error = f"falhou: o arquivo ficou incompleto ({size} de {chars + 2 * n} bytes)"
+                up["stage"] = "delete"
+                return f"M30 {up['file']}"
+            self._up_end(True, "concluída")
+            if up["print"]:
+                self.start_sd(up["file"])
+            return None
+        if stage == "delete":
+            self._up_end(False, self._up_error)
+            self.cmds.append("M20")
+        return None
+
+    def _watch_upload(self, l):
+        """Confere as respostas durante a gravação."""
+        up = self.st["up"]
+        low = l.lower()
+        if "writing to file" in low:
+            self._up_seen.add("writing")
+        elif up["stage"] == "send":
+            if "error writing" in low or "write to file" in low:
+                self._up_error = self._up_error or "falhou: erro ao gravar (cartão cheio ou protegido?)"
+            elif "busy:" in low or low == "start" or "unknown command" in low:
+                # a impressora saiu do modo de gravação: não mandar mais nenhuma linha
+                self.up_lines = []
+                self._up_end(False, "interrompida: a impressora saiu do modo de gravação")
+                self.cmds.append("M29")
+
     # ------------------------------------------------------------ laço serial
     def _send_line(self, line, from_job=False):
         body = f"N{self.line_no} {line}"
         raw = f"{body}*{checksum(body)}\n"
-        self.last_sent = raw
+        self.sent[self.line_no] = raw.encode()
+        while len(self.sent) > 20:
+            self.sent.popitem(last=False)
         self.last_cmd = line.upper()
         self.line_no += 1
         self.ser.write(raw.encode())
@@ -214,6 +375,11 @@ class Printer:
     def _next(self):
         now = time.time()
         with self.lock:
+            if self.st["up"]["active"]:
+                # nada de M105/M27 aqui: tudo que for enviado vai para dentro do arquivo
+                stage = self.st["up"]["stage"]
+                line = self._next_upload()
+                return line, stage in ("open", "send") and line != "M29"
             if self.cmds:
                 return self.cmds.popleft(), False
             if now - self.last_poll >= 2:
@@ -248,6 +414,8 @@ class Printer:
             with self.lock:
                 self.st["connected"] = True
                 self.st["connecting"] = False
+            # M29: se um programa caiu no meio de uma gravação, fecha o arquivo antes de tudo.
+            self.send("M29")
             # M27 primeiro: se já houver impressão do cartão, não mexe no cartão.
             self.send("M27", "M155 S0", "M115", "M114", "M851")
             while self.running:
@@ -264,6 +432,12 @@ class Printer:
         finally:
             self.running = False
             try:
+                if self.st["up"]["active"]:
+                    self.ser.write(b"M29\n")
+                    self.ser.flush()
+            except Exception:
+                pass
+            try:
                 self.ser.close()
             except Exception:
                 pass
@@ -273,6 +447,8 @@ class Printer:
                     self.st["job"]["active"] = False
                     self.st["job"]["result"] = "interrompida (conexão perdida)"
                 self.job_lines = None
+                if self.st["up"]["active"]:
+                    self._up_end(False, "interrompida (conexão perdida); há um arquivo incompleto no cartão")
                 self.st["connected"] = False
                 self.st["connecting"] = False
             self.log("info", "Desconectado.")
@@ -291,6 +467,11 @@ class Printer:
             return
         st = self.st
         quiet = False
+        if st["up"]["active"]:
+            self._watch_upload(l)
+        elif "Done saving file" in l:
+            self.log("warn", "Uma gravação anterior foi interrompida: há um arquivo incompleto no cartão.")
+            return
 
         # malha de nivelamento (M420 V)
         if self._mesh is not None:
@@ -308,10 +489,14 @@ class Printer:
 
         if l.startswith("ok"):
             self.last_activity = time.time()
-            if self.resend and self.last_sent:
-                self.ser.write(self.last_sent.encode())
-                self.resend = False
+            raw = self.sent.get(self.resend_from) if self.resend_from is not None else None
+            if raw:
+                self.ser.write(raw)
+                self.resend_from += 1
+                if self.resend_from >= self.line_no:
+                    self.resend_from = None
             else:
+                self.resend_from = None
                 self.waiting = False
                 if self.last_cmd == "M27" and not st["sd_checked"]:
                     st["sd_checked"] = True
@@ -319,7 +504,8 @@ class Printer:
                         self.cmds.extend(["M20", "M420 V"])
             quiet = True
         elif l.lower().startswith(("resend:", "rs:")):
-            self.resend = True
+            m = re.search(r"\d+", l)
+            self.resend_from = int(m.group()) if m else self.line_no - 1
             quiet = True
         elif "busy:" in l:
             self.last_activity = time.time()
@@ -363,6 +549,7 @@ class Printer:
             quiet = True
         elif "End file list" in l:
             st["files"] = self._files or []
+            self._up_seen.add("listed")
             st["sd_ok"] = True
             self._files = None
             quiet = True
@@ -409,7 +596,9 @@ class Printer:
         if quiet:
             return
         low = l.lower()
-        if l.startswith("Error") or "halted" in low or "mintemp" in low or "runaway" in low:
+        if "checksum" in low or "line number is not" in low:
+            self.log("warn", f"Falha de transmissão, linha reenviada ({l})")
+        elif l.startswith("Error") or "halted" in low or "mintemp" in low or "runaway" in low:
             self.log("err", l)
         elif "unknown command" in low:
             self.log("warn", l)
@@ -447,6 +636,9 @@ def blocked_reason(req):
     if not P.locked:
         return None
     a = req.get("action")
+    if P.st["up"]["active"]:
+        return None if a in ("up_cancel", "emergency") else \
+            "Copiando arquivo para o cartão. Espere terminar ou cancele a cópia."
     if a not in PRINT_OK_ACTIONS:
         return LOCK_MSG
     if a == "temp":
@@ -474,6 +666,8 @@ def act(req):
             return {"ok": False, "msg": f"Não consegui abrir {req['port']}. Feche Cura/Pronterface e tente de novo. ({e})"}
         return {"ok": True}
     if a == "disconnect":
+        if P.st["up"]["active"]:
+            return {"ok": False, "msg": "Cancele a cópia para o cartão antes de desconectar."}
         P.disconnect()
         return {"ok": True}
     if not P.connected:
@@ -536,11 +730,9 @@ def act(req):
     elif a == "sd_list":
         P.send("M21", "M20")
     elif a == "sd_print":
-        name = req["file"]
-        with P.lock:
-            P._idle_reports = 0
-            st["sd"].update(active=True, paused=False, done=False, file=name, progress=0.0, elapsed=0)
-        P.send(f"M23 {name}", "M24", "M27")
+        P.start_sd(req["file"])
+    elif a == "up_cancel":
+        P.cancel_upload()
     elif a == "sd_pause":
         st["sd"]["paused"] = True
         P.send("M25")
@@ -640,7 +832,15 @@ class Handler(BaseHTTPRequestHandler):
             if P.locked:
                 return self._json({"ok": False, "msg": "Já há uma impressão em andamento."})
             name = unquote(parse_qs(u.query).get("name", ["arquivo.gcode"])[0])
-            P.start_job(name, body.decode("utf-8", errors="replace"))
+            q = parse_qs(u.query)
+            text = body.decode("utf-8", errors="replace")
+            if q.get("to", ["usb"])[0] == "sd":
+                try:
+                    P.start_upload(name, text, q.get("print", ["0"])[0] == "1")
+                except ValueError as e:
+                    return self._json({"ok": False, "msg": str(e)})
+            else:
+                P.start_job(name, text)
             return self._json({"ok": True})
         self._send(404, "{}")
 
@@ -664,11 +864,11 @@ def already_running():
 
 
 def watchdog(server):
-    """Fecha o programa quando a janela é fechada (exceto durante impressão USB)."""
+    """Fecha o programa quando a janela é fechada (exceto durante impressão ou cópia pelo USB)."""
     while True:
         time.sleep(5)
         seen = LAST_SEEN[0]
-        if seen and time.time() - seen > 25 and not P.st["job"]["active"]:
+        if seen and time.time() - seen > 25 and not (P.st["job"]["active"] or P.st["up"]["active"]):
             P.disconnect()
             server.shutdown()
             return

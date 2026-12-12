@@ -26,6 +26,9 @@ Tema escuro:
 - **Filamento:** extrudar, retrair e troca passo a passo
 - **Nivelamento:** teste do papel, malha medida pelo sensor e Z-offset
 - **Imprimir:** pelo cartão de memória ou pelo USB
+- **Salvar no cartão:** copia um `.gcode` do computador para o cartão pelo cabo
+  USB e, se quiser, começa a imprimir. Depois da cópia, o computador pode ser
+  desligado
 - **Console:** mensagens da impressora e envio de G-code
 - **Proteção:** durante a impressão, movimento, Home, filamento, nivelamento e
   desligar aquecedores ficam bloqueados
@@ -83,7 +86,9 @@ computador.
 - A porcentagem da ventoinha mostra o último valor definido no programa, não o
   que o G-code da peça definiu.
 - Durante a impressão pelo cartão, a posição X/Y/Z mostrada não é atualizada.
-- Na impressão pelo USB, o computador precisa ficar ligado até o fim.
+- Na impressão direta pelo USB, o computador precisa ficar ligado até o fim.
+- A cópia para o cartão é lenta: cerca de 5 KB/s, ou 3 a 4 minutos por MB. Os
+  comentários do G-code são removidos e o arquivo recebe um nome curto.
 - O Home (`G28`) pode desativar a malha. Para usá-la ao imprimir, coloque
   `M420 S1` depois do `G28` no G-code inicial do fatiador.
 
