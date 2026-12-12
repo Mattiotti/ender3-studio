@@ -1,0 +1,641 @@
+#!/usr/bin/env python3
+"""Ender 3 Studio - controle da Ender 3 Pro pelo USB, com interface moderna.
+
+O Python conversa com a impressora pela porta serial e serve a interface
+(ui/index.html) em http://127.0.0.1:8765, aberta como janela de aplicativo.
+
+Requisitos: Python 3 + pyserial  (python -m pip install pyserial)
+Uso:  pythonw ender3_studio.py        (ou  python ender3_studio.py --no-browser)
+"""
+import collections
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, unquote, urlparse
+
+import serial
+from serial.tools import list_ports
+
+HOST, PORT = "127.0.0.1", 8765
+BAUD = 115200
+UI_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui", "index.html")
+QUIET = {"M105", "M114", "M27", "M31"}
+
+RE_TEMP = re.compile(r"T:\s*([\d.]+)\s*/\s*([\d.]+).*?B:\s*([\d.]+)\s*/\s*([\d.]+)")
+RE_POS = re.compile(r"X:\s*([-\d.]+)\s+Y:\s*([-\d.]+)\s+Z:\s*([-\d.]+)")
+RE_ZOFF = re.compile(r"(?:M851|Probe Offset).*?Z:?\s*([-\d.]+)")
+RE_SDPROG = re.compile(r"SD printing byte (\d+)/(\d+)")
+RE_MESH_HDR = re.compile(r"^\s*\d+(\s+\d+)+\s*$")
+RE_MESH_ROW = re.compile(r"^\s*\d+((\s+[-+]?\d*\.\d+)+)\s*$")
+
+
+def checksum(s):
+    cs = 0
+    for ch in s:
+        cs ^= ord(ch)
+    return cs & 0xFF
+
+
+def parse_duration(s):
+    total = 0
+    for n, unit in re.findall(r"(\d+)\s*([dhms])", s):
+        total += int(n) * {"d": 86400, "h": 3600, "m": 60, "s": 1}[unit]
+    return total
+
+
+class Printer:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.cmds = collections.deque()
+        self.ser = None
+        self.thread = None
+        self.running = False
+        self.waiting = False
+        self.line_no = 0
+        self.last_sent = None
+        self.resend = False
+        self.last_activity = 0.0
+        self.last_poll = 0.0
+        self.last_sdpoll = 0.0
+        self.logs = collections.deque(maxlen=1500)
+        self.log_id = 0
+        self.history = collections.deque(maxlen=900)
+        self._files = None
+        self._mesh = None
+        self._asked_file = False
+        self.job_lines = None
+        self.job_idx = 0
+        self.reset_state()
+
+    # ------------------------------------------------------------ estado
+    def reset_state(self):
+        self.st = {
+            "connected": False, "connecting": False, "port": None, "firmware": None,
+            "hot": None, "hotT": 0.0, "bed": None, "bedT": 0.0,
+            "x": None, "y": None, "z": None, "homed": False,
+            "zoff": None, "leveling": None, "mesh": None,
+            "sd_ok": None, "files": None,
+            "sd": {"active": False, "paused": False, "done": False, "file": None,
+                   "progress": 0.0, "elapsed": None},
+            "job": {"active": False, "paused": False, "name": None, "done": 0, "total": 0,
+                    "started": None, "result": None},
+            "fan": 0, "speed": 100, "flow": 100, "babystep": 0.0,
+            "busy": False, "queue": 0,
+        }
+
+    def log(self, kind, text):
+        with self.lock:
+            self.log_id += 1
+            self.logs.append((self.log_id, time.time(), kind, text))
+
+    def snapshot(self, since):
+        with self.lock:
+            st = json.loads(json.dumps(self.st))
+            st["busy"] = self.waiting
+            st["queue"] = len(self.cmds)
+            return {
+                "state": st,
+                "history": list(self.history),
+                "logs": [l for l in self.logs if l[0] > since],
+                "now": time.time(),
+            }
+
+    # ------------------------------------------------------------ conexão
+    @property
+    def connected(self):
+        return self.running and self.ser is not None
+
+    def connect(self, port):
+        if self.running:
+            return
+        self.ser = serial.Serial(port, BAUD, timeout=0.1, write_timeout=2)
+        with self.lock:
+            self.cmds.clear()
+            self.reset_state()
+            self.st["connecting"] = True
+            self.st["port"] = port
+            self.history.clear()
+        self.waiting = False
+        self.resend = False
+        self.job_lines = None
+        self.running = True
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def disconnect(self):
+        self.running = False
+        if self.thread and self.thread is not threading.current_thread():
+            self.thread.join(timeout=3)
+
+    def send(self, *cmds):
+        with self.lock:
+            for c in cmds:
+                for line in str(c).splitlines():
+                    line = line.split(";", 1)[0].strip()
+                    if not line:
+                        continue
+                    word = line.split()[0].upper()
+                    if word == "G28" and line.strip().upper() == "G28":
+                        self.st["homed"] = True
+                    elif word in ("M84", "M18"):
+                        self.st["homed"] = False
+                    self.cmds.append(line)
+
+    def emergency(self):
+        with self.lock:
+            self.cmds.clear()
+            self.job_lines = None
+            self.st["job"]["active"] = False
+        if self.ser:
+            try:
+                self.ser.write(b"M112\n")
+            except Exception:
+                pass
+        self.log("err", "PARADA DE EMERGÊNCIA enviada (M112). Desconecte e conecte de novo para reiniciar a placa.")
+
+    def unlock(self):
+        self.waiting = False
+        self.resend = False
+        self.log("warn", "Fila destravada manualmente.")
+
+    # ------------------------------------------------------------ impressão USB
+    def start_job(self, name, text):
+        lines = [l.split(";", 1)[0].strip() for l in text.splitlines()]
+        lines = [l for l in lines if l]
+        with self.lock:
+            self.job_lines = lines
+            self.job_idx = 0
+            self.st["job"] = {"active": True, "paused": False, "name": name, "done": 0,
+                              "total": len(lines), "started": time.time(), "result": None}
+        self.log("info", f"Impressão pelo USB iniciada: {name} ({len(lines)} linhas)")
+
+    def stop_job(self, result="cancelada"):
+        with self.lock:
+            self.job_lines = None
+            self.cmds.clear()
+            self.st["job"]["active"] = False
+            self.st["job"]["paused"] = False
+            self.st["job"]["result"] = result
+
+    # ------------------------------------------------------------ laço serial
+    def _send_line(self, line, from_job=False):
+        body = f"N{self.line_no} {line}"
+        raw = f"{body}*{checksum(body)}\n"
+        self.last_sent = raw
+        self.line_no += 1
+        self.ser.write(raw.encode())
+        self.waiting = True
+        self.last_activity = time.time()
+        if not from_job and line.split()[0].upper() not in QUIET:
+            self.log("tx", line)
+
+    def _next(self):
+        now = time.time()
+        with self.lock:
+            if self.cmds:
+                return self.cmds.popleft(), False
+            if now - self.last_poll >= 2:
+                self.last_poll = now
+                return "M105", False
+            if now - self.last_sdpoll >= 6 and self.st["sd_ok"]:
+                self.last_sdpoll = now
+                if self.st["sd"]["active"]:
+                    self.cmds.append("M31")
+                return "M27", False
+            job = self.st["job"]
+            if self.job_lines is not None and not job["paused"]:
+                if self.job_idx < len(self.job_lines):
+                    line = self.job_lines[self.job_idx]
+                    self.job_idx += 1
+                    job["done"] = self.job_idx
+                    return line, True
+                self.job_lines = None
+                job["active"] = False
+                job["result"] = "concluída"
+                self.log("ok", f"Impressão pelo USB concluída: {job['name']}")
+        return None, False
+
+    def _loop(self):
+        try:
+            self.log("info", f"Conectando em {self.st['port']}... (a placa reinicia ao conectar)")
+            t0 = time.time()
+            while self.running and time.time() - t0 < 2.5:
+                self._read()
+            self.line_no = 0
+            self._send_line("M110 N0")
+            with self.lock:
+                self.st["connected"] = True
+                self.st["connecting"] = False
+            self.send("M155 S0", "M115", "M114", "M851", "M21", "M20", "M420 V", "M27")
+            while self.running:
+                self._read()
+                if not self.waiting:
+                    line, from_job = self._next()
+                    if line:
+                        self._send_line(line, from_job)
+                elif time.time() - self.last_activity > 45:
+                    self.log("warn", "Sem resposta 'ok' há 45 s - seguindo em frente.")
+                    self.waiting = False
+        except (serial.SerialException, OSError) as e:
+            self.log("err", f"Erro de comunicação: {e}")
+        finally:
+            self.running = False
+            try:
+                self.ser.close()
+            except Exception:
+                pass
+            self.ser = None
+            with self.lock:
+                if self.st["job"]["active"]:
+                    self.st["job"]["active"] = False
+                    self.st["job"]["result"] = "interrompida (conexão perdida)"
+                self.job_lines = None
+                self.st["connected"] = False
+                self.st["connecting"] = False
+            self.log("info", "Desconectado.")
+
+    def _read(self):
+        raw = self.ser.readline()
+        while raw:
+            with self.lock:
+                self._handle(raw.decode(errors="replace").strip())
+            if not self.ser.in_waiting:
+                break
+            raw = self.ser.readline()
+
+    def _handle(self, l):
+        if not l or l.startswith("TT::"):
+            return
+        st = self.st
+        quiet = False
+
+        # malha de nivelamento (M420 V)
+        if self._mesh is not None:
+            m = RE_MESH_ROW.match(l)
+            if m:
+                self._mesh.append([float(v) for v in m.group(1).split()])
+                return
+            if RE_MESH_HDR.match(l):
+                return
+            st["mesh"] = self._mesh or None
+            self._mesh = None
+        if "Bilinear Leveling Grid" in l or "Mesh Bed Leveling" in l:
+            self._mesh = []
+            return
+
+        if l.startswith("ok"):
+            self.last_activity = time.time()
+            if self.resend and self.last_sent:
+                self.ser.write(self.last_sent.encode())
+                self.resend = False
+            else:
+                self.waiting = False
+            quiet = True
+        elif l.lower().startswith(("resend:", "rs:")):
+            self.resend = True
+            quiet = True
+        elif "busy:" in l:
+            self.last_activity = time.time()
+            quiet = "processing" in l
+            if "paused for user" in l:
+                self.log("warn", "A impressora está esperando um clique no botão dela. "
+                                 "Use 'Destravar' no console ou reconecte.")
+                quiet = True
+
+        m = RE_TEMP.search(l)
+        if m:
+            hot, hotT, bed, bedT = map(float, m.groups())
+            st.update(hot=hot, hotT=hotT, bed=bed, bedT=bedT)
+            self.history.append((round(time.time(), 1), hot, hotT, bed, bedT))
+            if " W:" in l:
+                self.last_activity = time.time()
+            quiet = True
+        m = RE_POS.search(l)
+        if m and "Count" in l:
+            st["x"], st["y"], st["z"] = map(float, m.groups())
+            quiet = True
+        m = RE_ZOFF.search(l)
+        if m:
+            st["zoff"] = float(m.group(1))
+        if "Bed Leveling ON" in l:
+            st["leveling"] = True
+        elif "Bed Leveling OFF" in l:
+            st["leveling"] = False
+        if "FIRMWARE_NAME:" in l:
+            st["firmware"] = l.split("FIRMWARE_NAME:")[1].split(" SOURCE")[0]
+        if l.startswith("Cap:") or "FIRMWARE_NAME" in l:
+            quiet = True
+
+        # cartão SD
+        if "SD card ok" in l:
+            st["sd_ok"] = True
+        elif "No SD card" in l or "SD init fail" in l:
+            st["sd_ok"] = False
+        if "Begin file list" in l:
+            self._files = []
+            quiet = True
+        elif "End file list" in l:
+            st["files"] = self._files or []
+            self._files = None
+            quiet = True
+        elif self._files is not None:
+            name = l.split(" ")[0]
+            size = l.split(" ")[1] if len(l.split(" ")) > 1 else "0"
+            if name.lower().endswith((".gco", ".gcode", ".g")) and not name.startswith("/"):
+                self._files.append({"name": name, "size": int(size) if size.isdigit() else 0})
+            quiet = True
+        sd = st["sd"]
+        m = RE_SDPROG.search(l)
+        if m:
+            a, b = int(m.group(1)), int(m.group(2))
+            sd.update(active=True, paused=False, done=False, progress=100.0 * a / max(b, 1))
+            if not sd["file"] and not self._asked_file:
+                self._asked_file = True
+                self.cmds.append("M27 C")
+            quiet = True
+        if l.startswith("Current file:"):
+            name = l.split(":", 1)[1].strip().split(" ")[0]
+            if name and "(no" not in name:
+                sd["file"] = name
+            quiet = True
+        if "Not SD printing" in l:
+            if sd["active"] and not sd["paused"]:
+                sd["active"] = False
+            quiet = True
+        if "Done printing file" in l:
+            sd.update(active=False, paused=False, done=True, progress=100.0)
+            self.log("ok", "Impressão do cartão concluída!")
+            quiet = True
+        if "Print time:" in l:
+            sd["elapsed"] = parse_duration(l.split("Print time:")[1])
+            quiet = True
+
+        if "cold extrusion prevented" in l:
+            self.log("warn", "Extrusão bloqueada: o bico está frio (precisa de 170 °C ou mais).")
+            return
+        if quiet:
+            return
+        low = l.lower()
+        if l.startswith("Error") or "halted" in low or "mintemp" in low or "runaway" in low:
+            self.log("err", l)
+        elif "unknown command" in low:
+            self.log("warn", l)
+        else:
+            self.log("rx", l)
+
+
+# ======================================================================= ações
+P = Printer()
+
+
+def heat_cmds(req):
+    """Comandos para garantir bico quente antes de mexer no filamento."""
+    if req.get("heat"):
+        return [f"M109 S{int(req['heat'])}"]
+    hot, hotT = P.st["hot"] or 0, P.st["hotT"] or 0
+    if hotT >= 170 and hot < hotT - 3:
+        return [f"M109 S{int(hotT)}"]
+    return []
+
+
+def act(req):
+    a = req.get("action")
+    st = P.st
+
+    if a == "connect":
+        try:
+            P.connect(req["port"])
+        except serial.SerialException as e:
+            return {"ok": False, "msg": f"Não consegui abrir {req['port']}. Feche Cura/Pronterface e tente de novo. ({e})"}
+        return {"ok": True}
+    if a == "disconnect":
+        P.disconnect()
+        return {"ok": True}
+    if not P.connected:
+        return {"ok": False, "msg": "Conecte a impressora primeiro."}
+
+    if a == "gcode":
+        P.send(*req.get("cmds", []))
+    elif a == "jog":
+        axis, d = req["axis"].upper(), float(req["dist"])
+        feed = 600 if axis == "Z" else 4000
+        P.send("G91", f"G0 {axis}{d:g} F{feed}", "G90", "M114")
+    elif a == "home":
+        axes = req.get("axes", "")
+        P.send(f"G28 {axes}".strip(), "M114")
+    elif a == "temp":
+        if req.get("hot") is not None:
+            P.send(f"M104 S{int(req['hot'])}")
+        if req.get("bed") is not None:
+            P.send(f"M140 S{int(req['bed'])}")
+    elif a == "cooldown":
+        P.send("M104 S0", "M140 S0")
+    elif a == "fan":
+        pct = max(0, min(100, int(req["pct"])))
+        st["fan"] = pct
+        P.send(f"M106 S{round(pct * 2.55)}" if pct else "M107")
+    elif a == "extrude":
+        mm = float(req["mm"])
+        P.send(*heat_cmds(req), "M83", f"G1 E{mm:g} F{300 if mm > 0 else 1200}", "M82")
+    elif a == "unload":
+        P.send(*heat_cmds(req), "M83", "G1 E10 F300", *(["G1 E-100 F1500"] * 4), "G1 E-20 F1500", "M82")
+        P.log("info", "Descarregando filamento... quando o motor parar, puxe o filamento para fora.")
+    elif a == "load":
+        P.send(*heat_cmds(req), "M83", *(["G1 E100 F1500"] * 3), "G1 E30 F1500", "G1 E30 F180", "M82")
+        P.log("info", "Carregando filamento...")
+    elif a == "motors_off":
+        P.send("M84")
+    elif a == "present":
+        P.send("G90", "G0 Z15 F600", "G0 X0 Y220 F4000", "M114")
+    elif a == "level_point":
+        pre = [] if st["homed"] else ["G28"]
+        P.send(*pre, "G90", "G0 Z5 F600", f"G0 X{float(req['x']):g} Y{float(req['y']):g} F5000",
+               "G0 Z0 F300", "M114")
+    elif a == "auto_level":
+        bed = int(req.get("bed", 60))
+        P.send(f"M190 S{bed}" if bed else "", "G28", "G29", "M420 S1", "M500", "M420 V", "M114")
+        P.log("info", "Medindo a mesa... isso leva alguns minutos. A malha será salva ao final.")
+    elif a == "mesh_refresh":
+        P.send("M420 V")
+    elif a == "leveling":
+        P.send(f"M420 S{1 if req.get('on') else 0}", "M500", "M420 V")
+    elif a == "zoff":
+        P.send(f"M851 Z{float(req['z']):.2f}", "M500", "M851")
+    elif a == "zoff_test":
+        P.send("G28", "G90", "G0 X117.5 Y117.5 F5000", "G0 Z0 F300", "M114")
+    elif a == "save":
+        P.send("M500")
+    elif a == "sd_list":
+        P.send("M21", "M20")
+    elif a == "sd_print":
+        name = req["file"]
+        with P.lock:
+            st["sd"].update(active=True, paused=False, done=False, file=name, progress=0.0, elapsed=0)
+        P.send(f"M23 {name}", "M24", "M27")
+    elif a == "sd_pause":
+        st["sd"]["paused"] = True
+        P.send("M25")
+    elif a == "sd_resume":
+        st["sd"]["paused"] = False
+        P.send("M24")
+    elif a == "sd_stop":
+        with P.lock:
+            st["sd"].update(active=False, paused=False)
+        P.send("M25", "M524", "M104 S0", "M140 S0", "M107", "G91", "G0 Z10 F600", "G90", "G28 X Y", "M84")
+        P.log("info", "Impressão do cartão cancelada.")
+    elif a == "usb_pause":
+        st["job"]["paused"] = True
+    elif a == "usb_resume":
+        st["job"]["paused"] = False
+    elif a == "usb_stop":
+        P.stop_job()
+        P.send("M104 S0", "M140 S0", "M107", "G91", "G0 Z10 F600", "G90", "G28 X Y", "M84")
+        P.log("info", "Impressão pelo USB cancelada.")
+    elif a == "speed":
+        st["speed"] = int(req["pct"])
+        P.send(f"M220 S{st['speed']}")
+    elif a == "flow":
+        st["flow"] = int(req["pct"])
+        P.send(f"M221 S{st['flow']}")
+    elif a == "babystep":
+        dz = float(req["z"])
+        st["babystep"] = round(st["babystep"] + dz, 3)
+        P.send(f"M290 Z{dz:g}")
+    elif a == "power_resume":
+        P.send("M1000")
+    elif a == "emergency":
+        P.emergency()
+    elif a == "unlock":
+        P.unlock()
+    else:
+        return {"ok": False, "msg": f"Ação desconhecida: {a}"}
+    return {"ok": True}
+
+
+# ======================================================================= servidor
+LAST_SEEN = [0.0]
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code, body, ctype="application/json; charset=utf-8"):
+        data = body if isinstance(body, bytes) else body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _json(self, obj, code=200):
+        self._send(code, json.dumps(obj))
+
+    def _origin_ok(self):
+        origin = self.headers.get("Origin")
+        return origin in (None, f"http://{HOST}:{PORT}", f"http://localhost:{PORT}")
+
+    def do_GET(self):
+        u = urlparse(self.path)
+        if u.path in ("/", "/index.html"):
+            with open(UI_FILE, "rb") as f:
+                return self._send(200, f.read(), "text/html; charset=utf-8")
+        if u.path == "/api/state":
+            LAST_SEEN[0] = time.time()
+            since = int(parse_qs(u.query).get("log", ["0"])[0] or 0)
+            return self._json(P.snapshot(since))
+        if u.path == "/api/ports":
+            ports = [{"device": p.device, "desc": p.description,
+                      "likely": "CH340" in p.description or "USB" in p.description}
+                     for p in list_ports.comports()]
+            return self._json(ports)
+        self._send(404, "{}")
+
+    def do_POST(self):
+        if not self._origin_ok():
+            return self._send(403, "{}")
+        u = urlparse(self.path)
+        n = int(self.headers.get("Content-Length", 0))
+        body = self.rfile.read(n)
+        if u.path == "/api/action":
+            try:
+                req = json.loads(body or b"{}")
+                return self._json(act(req))
+            except Exception as e:
+                return self._json({"ok": False, "msg": str(e)})
+        if u.path == "/api/upload":
+            if not P.connected:
+                return self._json({"ok": False, "msg": "Conecte a impressora primeiro."})
+            name = unquote(parse_qs(u.query).get("name", ["arquivo.gcode"])[0])
+            P.start_job(name, body.decode("utf-8", errors="replace"))
+            return self._json({"ok": True})
+        self._send(404, "{}")
+
+
+def open_window(url):
+    for base in (os.environ.get("ProgramFiles(x86)", ""), os.environ.get("ProgramFiles", ""),
+                 os.environ.get("LOCALAPPDATA", "")):
+        exe = os.path.join(base, "Microsoft", "Edge", "Application", "msedge.exe")
+        if base and os.path.exists(exe):
+            subprocess.Popen([exe, f"--app={url}", "--window-size=1360,900"])
+            return
+    webbrowser.open(url)
+
+
+def already_running():
+    try:
+        with socket.create_connection((HOST, PORT), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+def watchdog(server):
+    """Fecha o programa quando a janela é fechada (exceto durante impressão USB)."""
+    while True:
+        time.sleep(5)
+        seen = LAST_SEEN[0]
+        if seen and time.time() - seen > 25 and not P.st["job"]["active"]:
+            P.disconnect()
+            server.shutdown()
+            return
+
+
+def auto_connect():
+    for p in list_ports.comports():
+        if "CH340" in p.description:
+            try:
+                P.connect(p.device)
+            except serial.SerialException as e:
+                P.log("warn", f"Não consegui conectar automaticamente em {p.device}: {e}")
+            return
+    P.log("info", "Impressora não encontrada. Ligue o cabo USB e clique em Conectar.")
+
+
+def main():
+    url = f"http://{HOST}:{PORT}/"
+    if already_running():
+        open_window(url)
+        return
+    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    server.daemon_threads = True
+    auto_connect()
+    if "--no-browser" not in sys.argv:
+        open_window(url)
+        threading.Thread(target=watchdog, args=(server,), daemon=True).start()
+    try:
+        server.serve_forever()
+    finally:
+        P.disconnect()
+
+
+if __name__ == "__main__":
+    main()
