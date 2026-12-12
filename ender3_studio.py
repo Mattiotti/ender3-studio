@@ -361,11 +361,12 @@ class Printer:
         """Confere as respostas durante a gravação."""
         up = self.st["up"]
         low = l.lower()
-        if "writing to file" in low:
+        # "error writing to file" também contém "writing to file": comparar o início
+        if low.startswith("writing to file"):
             self._up_seen.add("writing")
         elif up["stage"] == "send":
             if "error writing" in low or "write to file" in low:
-                self._up_error = self._up_error or "falhou: erro ao gravar (cartão cheio ou protegido?)"
+                self._up_error = self._up_error or "falhou: erro ao gravar no cartão (mal encaixado, cheio ou com defeito?)"
             elif "busy:" in low or low == "start" or "unknown command" in low:
                 # a impressora saiu do modo de gravação: não mandar mais nenhuma linha
                 self.up_lines = []
@@ -559,6 +560,7 @@ class Printer:
             st["sd_ok"] = True
         elif "No SD card" in l or "SD init fail" in l:
             st["sd_ok"] = False
+            st["files"] = None
         if "Begin file list" in l:
             self._files = []
             quiet = True

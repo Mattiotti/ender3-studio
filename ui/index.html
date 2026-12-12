@@ -699,7 +699,7 @@ async function uploadPrint(f) {
   if (!S?.connected) return toast('Conecte a impressora primeiro', 'err');
   if (isLocked()) return toast('Já há uma impressão em andamento', 'err');
   const size = f.size > 1048576 ? (f.size / 1048576).toFixed(1).replace('.', ',') + ' MB' : Math.ceil(f.size / 1024) + ' KB';
-  const how = await choose(f.name, `Tamanho: ${size} · cópia para o cartão: cerca de ${fmtDur(f.size / SD_RATE)}`, [
+  const how = await choose(f.name, `Tamanho: ${size} · cópia para o cartão: cerca de ${fmtDur(f.size / SD_RATE)}` + (f.size > 5e6 ? '\n\nArquivo grande: é muito mais rápido pôr o cartão num leitor no computador, copiar por lá e depois imprimir pelo programa.' : ''), [
     ['print', 'Salvar no cartão e imprimir', 'Quando a cópia terminar, o computador pode ser desligado.'],
     ['save', 'Só salvar no cartão', 'Para imprimir depois.'],
     ['usb', 'Imprimir direto pelo USB', 'Começa na hora, mas o computador precisa ficar ligado até o fim.']]);
@@ -866,7 +866,7 @@ function renderMesh() {
 }
 
 function renderFiles() {
-  const key = JSON.stringify(S.files) + selFile;
+  const key = JSON.stringify(S.files) + selFile + S.sd_ok;
   if (key === filesKey) return; filesKey = key;
   const el = $('#files');
   if (S.sd_ok === false) { el.innerHTML = '<div class="idle">Nenhum cartão de memória detectado.</div>'; return; }
