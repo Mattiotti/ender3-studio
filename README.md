@@ -6,12 +6,6 @@ aplicativo e funciona sem internet.
 
 ![Painel durante uma impressão pelo cartão de memória](docs/painel.png)
 
-> **Estado do projeto:** já foram usados na impressora abaixo: conexão, Home
-> X/Y, movimento do eixo Z, aquecimento do bico, extrusão, troca de filamento e
-> início de impressão pelo cartão. **Ainda não foram testados:** impressão pelo
-> USB, pausar e cancelar, medição automática da mesa, ajuste do Z-offset e
-> babystep. Fique perto da impressora ao usar essas funções.
-
 ## Telas
 
 Capturas feitas com a impressora conectada e imprimindo.
