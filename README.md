@@ -80,6 +80,8 @@ computador.
 - O firmware testado não tem `EMERGENCY_PARSER`: a parada de emergência pode
   esperar o comando em andamento terminar. Em perigo, desligue a impressora da
   tomada.
+- Depois de uma parada de emergência, é preciso desligar e ligar a impressora;
+  reconectar o USB não basta na placa testada.
 - O relatório automático de temperatura (`M155`) chega com caracteres
   duplicados nesse firmware, por isso o programa consulta com `M105`.
 - Os arquivos do cartão aparecem apenas com nomes curtos (`PIRAMI~1.GCO`).

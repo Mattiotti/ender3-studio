@@ -8,6 +8,7 @@ Requisitos: Python 3 + pyserial  (python -m pip install pyserial)
 Uso:  pythonw ender3_studio.py        (ou  python ender3_studio.py --no-browser)
 """
 import collections
+import hashlib
 import json
 import os
 import re
@@ -17,6 +18,7 @@ import sys
 import threading
 import time
 import unicodedata
+import urllib.request
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
@@ -27,6 +29,18 @@ from serial.tools import list_ports
 HOST, PORT = "127.0.0.1", 8765
 BAUD = 115200
 UI_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui", "index.html")
+
+
+def _load_ui():
+    """Lê a tela uma vez só, para ela ser sempre da mesma versão do programa em execução."""
+    with open(UI_FILE, "rb") as f:
+        html = f.read()
+    with open(os.path.abspath(__file__), "rb") as f:
+        version = hashlib.sha256(f.read() + html).hexdigest()[:12]
+    return html.replace(b"__VERSION__", version.encode()), version
+
+
+UI_HTML, VERSION = _load_ui()
 QUIET = {"M105", "M114", "M27", "M31"}
 
 RE_TEMP = re.compile(r"T:\s*([\d.]+)\s*/\s*([\d.]+).*?B:\s*([\d.]+)\s*/\s*([\d.]+)")
@@ -149,6 +163,7 @@ class Printer:
             st["queue"] = len(self.cmds)
             st["locked"] = self.locked
             return {
+                "version": VERSION,
                 "state": st,
                 "history": list(self.history),
                 "logs": [l for l in self.logs if l[0] > since],
@@ -221,7 +236,7 @@ class Printer:
                 self.ser.write(b"M112\n")
             except Exception:
                 pass
-        self.log("err", "PARADA DE EMERGÊNCIA enviada (M112). Desconecte e conecte de novo para reiniciar a placa.")
+        self.log("err", "PARADA DE EMERGÊNCIA enviada (M112). Para voltar a usar: desligue a impressora, tire o cabo USB por 10 segundos, ligue tudo e reconecte.")
 
     def unlock(self):
         self.waiting = False
@@ -405,7 +420,7 @@ class Printer:
 
     def _loop(self):
         try:
-            self.log("info", f"Conectando em {self.st['port']}... (a placa reinicia ao conectar)")
+            self.log("info", f"Conectando em {self.st['port']}...")
             t0 = time.time()
             while self.running and time.time() - t0 < 2.5:
                 self._read()
@@ -801,8 +816,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u = urlparse(self.path)
         if u.path in ("/", "/index.html"):
-            with open(UI_FILE, "rb") as f:
-                return self._send(200, f.read(), "text/html; charset=utf-8")
+            return self._send(200, UI_HTML, "text/html; charset=utf-8")
+        if u.path == "/api/version":
+            return self._json({"version": VERSION})
         if u.path == "/api/state":
             LAST_SEEN[0] = time.time()
             since = int(parse_qs(u.query).get("log", ["0"])[0] or 0)
@@ -820,6 +836,12 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         n = int(self.headers.get("Content-Length", 0))
         body = self.rfile.read(n)
+        if u.path == "/api/quit":         # uma versão mais nova pediu para assumir
+            if P.locked or P.st["connecting"]:
+                return self._json({"ok": False})
+            self._json({"ok": True})
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
+            return
         if u.path == "/api/action":
             try:
                 req = json.loads(body or b"{}")
@@ -833,8 +855,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": False, "msg": "Já há uma impressão em andamento."})
             name = unquote(parse_qs(u.query).get("name", ["arquivo.gcode"])[0])
             q = parse_qs(u.query)
+            to = q.get("to", [""])[0]
+            if to not in ("sd", "usb") or q.get("v", [""])[0] != VERSION:
+                return self._json({"ok": False, "msg": "A tela é de outra versão do programa. "
+                                                       "Nada foi enviado: feche e abra o programa."})
             text = body.decode("utf-8", errors="replace")
-            if q.get("to", ["usb"])[0] == "sd":
+            if to == "sd":
                 try:
                     P.start_upload(name, text, q.get("print", ["0"])[0] == "1")
                 except ValueError as e:
@@ -863,6 +889,25 @@ def already_running():
         return False
 
 
+def replace_old(url):
+    """Pede para uma versão diferente, e parada, encerrar. True se a porta ficou livre."""
+    try:
+        with urllib.request.urlopen(url + "api/version", timeout=3) as r:
+            if json.load(r).get("version") == VERSION:
+                return False
+        req = urllib.request.Request(url + "api/quit", b"{}")
+        with urllib.request.urlopen(req, timeout=3) as r:
+            if not json.load(r).get("ok"):
+                return False
+    except (OSError, ValueError):
+        return False
+    for _ in range(40):
+        if not already_running():
+            return True
+        time.sleep(0.25)
+    return False
+
+
 def watchdog(server):
     """Fecha o programa quando a janela é fechada (exceto durante impressão ou cópia pelo USB)."""
     while True:
@@ -887,7 +932,7 @@ def auto_connect():
 
 def main():
     url = f"http://{HOST}:{PORT}/"
-    if already_running():
+    if already_running() and not replace_old(url):
         open_window(url)
         return
     server = ThreadingHTTPServer((HOST, PORT), Handler)
@@ -899,7 +944,8 @@ def main():
     try:
         server.serve_forever()
     finally:
-        P.disconnect()
+        P.disconnect()           # libera a COM antes de liberar a porta local
+        server.server_close()
 
 
 if __name__ == "__main__":

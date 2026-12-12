@@ -254,6 +254,7 @@ canvas{width:100%;display:block}
   <div class="content">
     <div class="offline-banner"><svg class="i" viewBox="0 0 24 24"><path d="M12 9v4M12 17h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg><span>Impressora desconectada. Ligue o cabo USB e clique em <b>Conectar</b> na barra lateral.</span></div>
 
+    <div class="offline-banner" id="oldBanner"><span>Uma versão antiga do programa ainda está rodando. <b>Feche esta janela, espere 30 segundos e abra de novo.</b> Até lá, o envio de arquivos fica desativado.</span></div>
     <div class="lock-banner"><svg class="i" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg><span id="lockText"></span></div>
 
     <!-- ================= PAINEL ================= -->
@@ -498,6 +499,8 @@ canvas{width:100%;display:block}
 <div class="toasts" id="toasts"></div>
 
 <script>
+const UI_VERSION = '__VERSION__';
+let OLD = false;
 const $ = s => document.querySelector(s), $$ = s => [...document.querySelectorAll(s)];
 let S = null, HIST = [], NOW = Date.now() / 1000, lastLog = 0;
 let step = 10, eAmt = 10, matTemp = 200, selFile = null, filesKey = '', meshKey = '';
@@ -600,7 +603,7 @@ function applyLock() {
   document.body.classList.toggle('locked', l);
   $$(LOCK_SEL).forEach(b => { if (!SAFE_GCODE.includes(b.dataset.gcode)) b.disabled = l; });
   $('#gfile').disabled = l;
-  $('#lockText').textContent = S?.up?.active ? 'Copiando para o cartão: não desligue nem suspenda o computador até terminar.' : 'Impressão em andamento: os controles que podem estragar a peça estão bloqueados.';
+  $('#lockText').textContent = S?.up?.active ? 'Copiando para o cartão: não desligue nem suspenda o computador até terminar.' : S?.sd_checked === false ? 'Esperando a impressora responder. Se demorar, desligue-a, tire o cabo USB por 10 segundos e ligue de novo.' : 'Impressão em andamento: os controles que podem estragar a peça estão bloqueados.';
   $('#sdPrint').disabled = l || !selFile;
 }
 
@@ -692,6 +695,7 @@ drop.addEventListener('drop', ev => ev.dataTransfer.files[0] && uploadPrint(ev.d
 $('#gfile').onchange = e => { e.target.files[0] && uploadPrint(e.target.files[0]); e.target.value = ''; };
 const SD_RATE = 5000; // bytes por segundo (medido na V4.2.7: ~5500)
 async function uploadPrint(f) {
+  if (OLD) return toast('Versão antiga em execução: feche o programa, espere 30 segundos e abra de novo.', 'err');
   if (!S?.connected) return toast('Conecte a impressora primeiro', 'err');
   if (isLocked()) return toast('Já há uma impressão em andamento', 'err');
   const size = f.size > 1048576 ? (f.size / 1048576).toFixed(1).replace('.', ',') + ' MB' : Math.ceil(f.size / 1024) + ' KB';
@@ -703,7 +707,7 @@ async function uploadPrint(f) {
   if (how !== 'save' && !await ask('Mesa livre?', how === 'print' ? 'A impressão começa sozinha assim que a cópia terminar.\n\nConfira se a mesa está livre.' : 'A impressão começa agora.\n\nConfira se a mesa está livre.', 'Sim, continuar')) return;
   const q = how === 'usb' ? 'to=usb' : 'to=sd&print=' + (how === 'print' ? 1 : 0);
   try {
-    const r = await (await fetch(`/api/upload?${q}&name=` + encodeURIComponent(f.name), {method: 'POST', body: f})).json();
+    const r = await (await fetch(`/api/upload?v=${UI_VERSION}&${q}&name=` + encodeURIComponent(f.name), {method: 'POST', body: f})).json();
     if (!r.ok) return toast(r.msg, 'err');
     toast(how === 'usb' ? 'Impressão pelo USB iniciada' : 'Copiando para o cartão…', 'ok');
   } catch (e) { toast('Sem comunicação com o programa', 'err'); }
@@ -723,7 +727,7 @@ async function printCtl(kind) {
 
 // emergência
 $('#estop').onclick = async () => {
-  if (await ask('Parada de emergência', 'Para tudo imediatamente (motores e aquecedores). Depois será preciso desconectar e conectar de novo.', 'PARAR AGORA', true)) api('emergency');
+  if (await ask('Parada de emergência', 'Para tudo imediatamente (motores e aquecedores). Depois será preciso desligar e ligar a impressora.', 'PARAR AGORA', true)) api('emergency');
 };
 
 // console
@@ -957,6 +961,9 @@ window.addEventListener('resize', drawChart);
 async function poll() {
   try {
     const j = await (await fetch('/api/state?log=' + lastLog)).json();
+    OLD = j.version !== UI_VERSION;
+    if (OLD && j.version && !document.querySelector('#modal.on')) return location.reload();
+    $('#oldBanner').style.display = OLD ? 'flex' : 'none';
     S = j.state; HIST = j.history; NOW = j.now;
     j.logs.forEach(addLog);
     render();
